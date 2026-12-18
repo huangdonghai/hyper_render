@@ -1277,10 +1277,6 @@ class _RenderHyperTable extends RenderBox
 
     final totalMin = minW.fold(0.0, (s, v) => s + v);
 
-    // Not enough room — clamp to min widths (table may overflow / scroll).
-    if (totalMin >= contentW) return List<double>.from(minW);
-
-    final surplus = contentW - totalMin;
     final fixedCol = List<bool>.filled(_columnCount, false);
     _forEach((child, pd) {
       if (!pd.fixedWidth) return;
@@ -1293,7 +1289,8 @@ class _RenderHyperTable extends RenderBox
     // Fixed-width columns keep their intrinsic/fixed width; the remaining
     // width belongs to auto columns. In CSS automatic table layout a table
     // with width:100% stretches its auto columns beyond their max-content
-    // width, so auto columns are deliberately not capped at maxW.
+    // width, and shrinks wrapping text inside them instead of overflowing
+    // the table when the intrinsic single-line width is too large.
     final fixedTotal = [
       for (var c = 0; c < _columnCount; c++)
         if (fixedCol[c]) minW[c] else 0.0,
@@ -1303,12 +1300,28 @@ class _RenderHyperTable extends RenderBox
         if (!fixedCol[c]) c,
     ];
     if (autoCols.isEmpty) {
+      final surplus = math.max(0.0, contentW - totalMin);
       return List<double>.generate(
           _columnCount, (c) => minW[c] + surplus / _columnCount);
     }
 
+    final room = math.max(0.0, contentW - fixedTotal);
     final autoMin = autoCols.fold(0.0, (sum, c) => sum + minW[c]);
-    final autoRoom = math.max(0.0, contentW - fixedTotal - autoMin);
+    final widths = List<double>.from(minW);
+    if (room <= autoMin) {
+      // Auto columns must shrink below their min-content width (wrapping
+      // cells); distribute the available room proportionally.
+      final weights = [
+        for (final c in autoCols) maxW[c] > 0 ? maxW[c] : math.max(1.0, minW[c]),
+      ];
+      final totalWeight = weights.fold(0.0, (a, b) => a + b);
+      for (var i = 0; i < autoCols.length; i++) {
+        widths[autoCols[i]] = room * (weights[i] / totalWeight);
+      }
+      return widths;
+    }
+
+    final autoRoom = room - autoMin;
     final weights = [
       for (final c in autoCols) math.max(0.0, maxW[c] - minW[c]),
     ];
@@ -1325,7 +1338,6 @@ class _RenderHyperTable extends RenderBox
       }
       totalWeight = weights.length.toDouble();
     }
-    final widths = List<double>.from(minW);
     for (var i = 0; i < autoCols.length; i++) {
       widths[autoCols[i]] += autoRoom * (weights[i] / totalWeight);
     }
