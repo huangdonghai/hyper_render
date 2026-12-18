@@ -5,6 +5,7 @@
 
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -278,10 +279,24 @@ class _HyperTableState extends State<HyperTable> {
               : rowVAlign != HyperVerticalAlign.baseline
                   ? rowVAlign
                   : HyperVerticalAlign.top;
-          final cellContent = Container(
-            padding: widget.cellPadding,
+          final cellStyle = cell.cellNode.style;
+          final cellPadding = _effectiveCellPadding(cellStyle);
+          Widget cellContent = Container(
+            padding: cellPadding,
             child: _buildCellContent(cell.cellNode),
           );
+          final fixedWidth = cellStyle.width;
+          final hasFixedWidth = fixedWidth != null && fixedWidth > 0;
+          if (hasFixedWidth) {
+            // CSS width on a table cell is a minimum content width; padding
+            // sits outside it. The surrounding table may still expand it.
+            cellContent = ConstrainedBox(
+              constraints: BoxConstraints(
+                minWidth: fixedWidth + cellPadding.horizontal,
+              ),
+              child: cellContent,
+            );
+          }
           children.add(_TableCellSlot(
             row: row,
             col: col,
@@ -289,6 +304,7 @@ class _HyperTableState extends State<HyperTable> {
             rowspan: cell.rowspan,
             verticalAlign: effectiveVAlign,
             background: cellBg,
+            fixedWidth: hasFixedWidth,
             child: cell.cellNode.isHeader
                 ? Semantics(header: true, child: cellContent)
                 : cellContent,
@@ -303,6 +319,9 @@ class _HyperTableState extends State<HyperTable> {
     final tableStyle = widget.tableNode.style;
     final borderCollapse = tableStyle.borderCollapse;
     final borderSpacing = tableStyle.borderSpacing ?? 2.0;
+    final explicitLines = borderCollapse == HyperBorderCollapse.collapse
+        ? _explicitBorderLines(grid)
+        : null;
 
     final tableWidget = _HyperTableWidget(
       columnCount: grid.columnCount,
@@ -311,6 +330,8 @@ class _HyperTableState extends State<HyperTable> {
       borderWidth: widget.borderWidth,
       borderCollapse: borderCollapse,
       borderSpacing: borderSpacing,
+      columnLines: explicitLines?.$1,
+      rowLines: explicitLines?.$2,
       children: children,
     );
 
@@ -328,6 +349,64 @@ class _HyperTableState extends State<HyperTable> {
       label: 'Table, ${grid.rowCount} rows, ${grid.columnCount} columns',
       child: depthWrapped,
     );
+  }
+
+  /// Cell padding from CSS, falling back to [HyperTable.cellPadding] for
+  /// programmatically built nodes that never went through style resolution.
+  EdgeInsets _effectiveCellPadding(ComputedStyle style) {
+    final explicit = style.isExplicitlySet('padding') ||
+        style.isExplicitlySet('padding-top') ||
+        style.isExplicitlySet('padding-right') ||
+        style.isExplicitlySet('padding-bottom') ||
+        style.isExplicitlySet('padding-left');
+    if (explicit || style.padding != EdgeInsets.zero) return style.padding;
+    return widget.cellPadding;
+  }
+
+  /// Authored border widths per side (CSS shorthand or longhand). UA default
+  /// borders are deliberately excluded: they drive the legacy grid fallback
+  /// until a page actually styles borders.
+  static EdgeInsets _explicitBorderWidths(ComputedStyle style) {
+    final all = style.isExplicitlySet('border') ||
+        style.isExplicitlySet('border-width');
+    double side(String property, double width) =>
+        (all || style.isExplicitlySet(property)) ? width : 0;
+    final w = style.borderWidth;
+    return EdgeInsets.fromLTRB(
+      side('border-left', w.left),
+      side('border-top', w.top),
+      side('border-right', w.right),
+      side('border-bottom', w.bottom),
+    );
+  }
+
+  /// Per-boundary widths for the collapsing border model: columns[0..cols]
+  /// are vertical borders (left edge, inner dividers, right edge), and
+  /// rows[0..rows] are horizontal borders. Returns null when no authored
+  /// border width is positive, keeping the legacy uniform grid behaviour.
+  (List<double>, List<double>)? _explicitBorderLines(_TableGrid grid) {
+    final cols = List<double>.filled(grid.columnCount + 1, 0);
+    final rows = List<double>.filled(grid.rowCount + 1, 0);
+    final tableWidths = _explicitBorderWidths(widget.tableNode.style);
+    cols[0] = tableWidths.left;
+    cols[grid.columnCount] = tableWidths.right;
+    rows[0] = tableWidths.top;
+    rows[grid.rowCount] = tableWidths.bottom;
+
+    for (final gridRow in grid.cells) {
+      for (final cell in gridRow) {
+        if (cell == null || !cell.isPrimary) continue;
+        final w = _explicitBorderWidths(cell.cellNode.style);
+        final endCol = math.min(cell.col + cell.colspan, grid.columnCount);
+        final endRow = math.min(cell.row + cell.rowspan, grid.rowCount);
+        cols[cell.col] = math.max(cols[cell.col], w.left);
+        cols[endCol] = math.max(cols[endCol], w.right);
+        rows[cell.row] = math.max(rows[cell.row], w.top);
+        rows[endRow] = math.max(rows[endRow], w.bottom);
+      }
+    }
+    if (!cols.any((v) => v > 0) && !rows.any((v) => v > 0)) return null;
+    return (cols, rows);
   }
 
   /// The grid colour without one from CSS: [HyperTable.borderColor], dimmed on
@@ -679,6 +758,10 @@ class _TableCellParentData extends ContainerBoxParentData<RenderBox> {
   /// paints it over the cell's whole slot, as a browser fills the cell box,
   /// rather than only behind the laid-out content.
   Color? background;
+
+  /// Whether the cell declared a fixed CSS/HTML width, which keeps the column
+  /// from absorbing surplus table width.
+  bool fixedWidth = false;
 }
 
 /// [ParentDataWidget] that injects row/col/colspan/rowspan/verticalAlign and
@@ -691,6 +774,7 @@ class _TableCellSlot extends ParentDataWidget<_TableCellParentData> {
   final int rowspan;
   final HyperVerticalAlign verticalAlign;
   final Color? background;
+  final bool fixedWidth;
 
   const _TableCellSlot({
     required this.row,
@@ -699,6 +783,7 @@ class _TableCellSlot extends ParentDataWidget<_TableCellParentData> {
     required this.rowspan,
     this.verticalAlign = HyperVerticalAlign.top,
     this.background,
+    this.fixedWidth = false,
     required super.child,
   });
 
@@ -724,6 +809,10 @@ class _TableCellSlot extends ParentDataWidget<_TableCellParentData> {
     }
     if (pd.verticalAlign != verticalAlign) {
       pd.verticalAlign = verticalAlign;
+      changed = true;
+    }
+    if (pd.fixedWidth != fixedWidth) {
+      pd.fixedWidth = fixedWidth;
       changed = true;
     }
     if (changed) {
@@ -753,6 +842,8 @@ class _HyperTableWidget extends MultiChildRenderObjectWidget {
   final double borderWidth;
   final HyperBorderCollapse borderCollapse;
   final double borderSpacing;
+  final List<double>? columnLines;
+  final List<double>? rowLines;
 
   const _HyperTableWidget({
     required this.columnCount,
@@ -761,6 +852,8 @@ class _HyperTableWidget extends MultiChildRenderObjectWidget {
     required this.borderWidth,
     required this.borderCollapse,
     required this.borderSpacing,
+    this.columnLines,
+    this.rowLines,
     required super.children,
   });
 
@@ -773,6 +866,8 @@ class _HyperTableWidget extends MultiChildRenderObjectWidget {
       borderWidth: borderWidth,
       borderCollapse: borderCollapse,
       borderSpacing: borderSpacing,
+      columnLines: columnLines,
+      rowLines: rowLines,
     );
   }
 
@@ -785,7 +880,9 @@ class _HyperTableWidget extends MultiChildRenderObjectWidget {
       ..borderColor = borderColor
       ..borderWidth = borderWidth
       ..borderCollapse = borderCollapse
-      ..borderSpacing = borderSpacing;
+      ..borderSpacing = borderSpacing
+      ..columnLines = columnLines
+      ..rowLines = rowLines;
   }
 }
 
@@ -835,6 +932,8 @@ class _RenderHyperTable extends RenderBox
   double _borderWidth;
   HyperBorderCollapse _borderCollapse;
   double _borderSpacing;
+  List<double>? _columnLines;
+  List<double>? _rowLines;
 
   /// Spacing reserved between adjacent cells (and around the table edge) during
   /// layout, positioning and intrinsic sizing.
@@ -847,6 +946,36 @@ class _RenderHyperTable extends RenderBox
   double get _cellGap => _borderCollapse == HyperBorderCollapse.separate
       ? _borderSpacing
       : _borderWidth;
+
+  bool get _usesExplicitLines =>
+      _borderCollapse == HyperBorderCollapse.collapse &&
+      _columnLines != null &&
+      _rowLines != null;
+
+  double _columnLine(int index) =>
+      _usesExplicitLines ? _columnLines![index] : _cellGap;
+
+  double _rowLine(int index) =>
+      _usesExplicitLines ? _rowLines![index] : _cellGap;
+
+  double _sumColumnLines(int from, int to) {
+    var total = 0.0;
+    for (var i = from; i < to; i++) {
+      total += _columnLine(i);
+    }
+    return total;
+  }
+
+  double _sumRowLines(int from, int to) {
+    var total = 0.0;
+    for (var i = from; i < to; i++) {
+      total += _rowLine(i);
+    }
+    return total;
+  }
+
+  double get _totalColumnLines => _sumColumnLines(0, _columnCount + 1);
+  double get _totalRowLines => _sumRowLines(0, _rowCount + 1);
 
   // ── layout cache ─────────────────────────────────────────────────────────
 
@@ -881,12 +1010,16 @@ class _RenderHyperTable extends RenderBox
     required double borderWidth,
     required HyperBorderCollapse borderCollapse,
     required double borderSpacing,
+    List<double>? columnLines,
+    List<double>? rowLines,
   })  : _columnCount = columnCount,
         _rowCount = rowCount,
         _borderColor = borderColor,
         _borderWidth = borderWidth,
         _borderCollapse = borderCollapse,
-        _borderSpacing = borderSpacing;
+        _borderSpacing = borderSpacing,
+        _columnLines = columnLines,
+        _rowLines = rowLines;
 
   set columnCount(int v) {
     if (_columnCount != v) {
@@ -928,6 +1061,20 @@ class _RenderHyperTable extends RenderBox
       _borderSpacing = v;
       // Only affects layout in separate mode, but the setter is cheap and a
       // mode switch may arrive in the same frame — always re-layout.
+      markNeedsLayout();
+    }
+  }
+
+  set columnLines(List<double>? v) {
+    if (!listEquals(_columnLines, v)) {
+      _columnLines = v == null ? null : List<double>.unmodifiable(v);
+      markNeedsLayout();
+    }
+  }
+
+  set rowLines(List<double>? v) {
+    if (!listEquals(_rowLines, v)) {
+      _rowLines = v == null ? null : List<double>.unmodifiable(v);
       markNeedsLayout();
     }
   }
@@ -974,7 +1121,7 @@ class _RenderHyperTable extends RenderBox
     });
 
     final result =
-        minW.fold(0.0, (s, v) => s + v) + _cellGap * (_columnCount + 1);
+        minW.fold(0.0, (s, v) => s + v) + _totalColumnLines;
     _lastMinIntrinsicWidthHeight = height;
     _minIntrinsicWidthCache = result;
     return result;
@@ -999,7 +1146,7 @@ class _RenderHyperTable extends RenderBox
     });
 
     final result =
-        maxW.fold(0.0, (s, v) => s + v) + _cellGap * (_columnCount + 1);
+        maxW.fold(0.0, (s, v) => s + v) + _totalColumnLines;
     _lastMaxIntrinsicWidthHeight = height;
     _maxIntrinsicWidthCache = result;
     return result;
@@ -1039,7 +1186,7 @@ class _RenderHyperTable extends RenderBox
         final cellW = _cellWidth(pd.col, pd.colspan, colW);
         final h = child.getMaxIntrinsicHeight(cellW);
         final endRow = math.min(pd.row + pd.rowspan, _rowCount);
-        double spanned = _cellGap * (endRow - pd.row - 1);
+        double spanned = _sumRowLines(pd.row + 1, endRow);
         for (int r = pd.row; r < endRow; r++) {
           spanned += rowH[r];
         }
@@ -1053,7 +1200,7 @@ class _RenderHyperTable extends RenderBox
       }
     });
 
-    return rowH.fold(0.0, (s, v) => s + v) + _cellGap * (_rowCount + 1);
+    return rowH.fold(0.0, (s, v) => s + v) + _totalRowLines;
   }
 
   // ── layout ───────────────────────────────────────────────────────────────
@@ -1079,9 +1226,9 @@ class _RenderHyperTable extends RenderBox
 
     // Step 4 — own size
     final totalW =
-        _colWidths!.fold(0.0, (s, v) => s + v) + _cellGap * (_columnCount + 1);
+        _colWidths!.fold(0.0, (s, v) => s + v) + _totalColumnLines;
     final totalH =
-        _rowHeights!.fold(0.0, (s, v) => s + v) + _cellGap * (_rowCount + 1);
+        _rowHeights!.fold(0.0, (s, v) => s + v) + _totalRowLines;
     size = constraints.constrain(Size(totalW, totalH));
   }
 
@@ -1111,7 +1258,7 @@ class _RenderHyperTable extends RenderBox
 
     // Content width after reserving space for inter-cell gaps.
     final contentW =
-        (availW - _cellGap * (_columnCount + 1)).clamp(0.0, double.infinity);
+        (availW - _totalColumnLines).clamp(0.0, double.infinity);
 
     final minW = List<double>.filled(_columnCount, 0.0);
     final maxW = List<double>.filled(_columnCount, 0.0);
@@ -1134,51 +1281,54 @@ class _RenderHyperTable extends RenderBox
     if (totalMin >= contentW) return List<double>.from(minW);
 
     final surplus = contentW - totalMin;
+    final fixedCol = List<bool>.filled(_columnCount, false);
+    _forEach((child, pd) {
+      if (!pd.fixedWidth) return;
+      final end = math.min(pd.col + pd.colspan, _columnCount);
+      for (var c = pd.col; c < end; c++) {
+        fixedCol[c] = true;
+      }
+    }, children);
 
-    // W3C: distribute surplus proportionally to each column's *flexibility*
-    // (maxW − minW), not its raw maxW.  Using raw maxW over-allocates to
-    // columns whose minW is already large (e.g. a fixed-width image cell),
-    // pushing them past their maxIntrinsicWidth and starving truly flexible
-    // columns.
-    final flex = List<double>.generate(
-      _columnCount,
-      (c) => math.max(0.0, maxW[c] - minW[c]),
-    );
-    final totalFlex = flex.fold(0.0, (s, v) => s + v);
-
-    // No flexibility anywhere (all columns already at their natural size) →
-    // fall back to equal distribution of any remaining space.
-    if (totalFlex <= 0) {
+    // Fixed-width columns keep their intrinsic/fixed width; the remaining
+    // width belongs to auto columns. In CSS automatic table layout a table
+    // with width:100% stretches its auto columns beyond their max-content
+    // width, so auto columns are deliberately not capped at maxW.
+    final fixedTotal = [
+      for (var c = 0; c < _columnCount; c++)
+        if (fixedCol[c]) minW[c] else 0.0,
+    ].fold(0.0, (a, b) => a + b);
+    final autoCols = [
+      for (var c = 0; c < _columnCount; c++)
+        if (!fixedCol[c]) c,
+    ];
+    if (autoCols.isEmpty) {
       return List<double>.generate(
           _columnCount, (c) => minW[c] + surplus / _columnCount);
     }
 
-    // Phase 1 — proportional allocation by flexibility.
-    final widths = List<double>.generate(
-      _columnCount,
-      (c) => minW[c] + surplus * (flex[c] / totalFlex),
-    );
-
-    // Phase 2 — cap any column that would exceed its natural maxW and
-    // redistribute the freed-up space equally among the still-uncapped ones.
-    // A single redistribution pass is sufficient for all practical tables.
-    double excess = 0;
-    int uncapped = 0;
-    for (int c = 0; c < _columnCount; c++) {
-      if (widths[c] > maxW[c]) {
-        excess += widths[c] - maxW[c];
-        widths[c] = maxW[c];
-      } else {
-        uncapped++;
+    final autoMin = autoCols.fold(0.0, (sum, c) => sum + minW[c]);
+    final autoRoom = math.max(0.0, contentW - fixedTotal - autoMin);
+    final weights = [
+      for (final c in autoCols) math.max(0.0, maxW[c] - minW[c]),
+    ];
+    var totalWeight = weights.fold(0.0, (a, b) => a + b);
+    if (totalWeight <= 0) {
+      totalWeight = autoCols.fold(0.0, (sum, c) => sum + maxW[c]);
+      for (var i = 0; i < weights.length; i++) {
+        weights[i] = maxW[autoCols[i]];
       }
     }
-    if (excess > 0 && uncapped > 0) {
-      final extra = excess / uncapped;
-      for (int c = 0; c < _columnCount; c++) {
-        if (widths[c] < maxW[c]) widths[c] += extra;
+    if (totalWeight <= 0) {
+      for (var i = 0; i < weights.length; i++) {
+        weights[i] = 1;
       }
+      totalWeight = weights.length.toDouble();
     }
-
+    final widths = List<double>.from(minW);
+    for (var i = 0; i < autoCols.length; i++) {
+      widths[autoCols[i]] += autoRoom * (weights[i] / totalWeight);
+    }
     return widths;
   }
 
@@ -1207,7 +1357,7 @@ class _RenderHyperTable extends RenderBox
     _forEach((child, pd) {
       if (pd.rowspan > 1) {
         final endRow = math.min(pd.row + pd.rowspan, _rowCount);
-        double spanned = _cellGap * (endRow - pd.row - 1);
+        double spanned = _sumRowLines(pd.row + 1, endRow);
         for (int r = pd.row; r < endRow; r++) {
           spanned += rowH[r];
         }
@@ -1225,7 +1375,7 @@ class _RenderHyperTable extends RenderBox
     _forEach((child, pd) {
       if (pd.rowspan > 1) {
         final endRow = math.min(pd.row + pd.rowspan, _rowCount);
-        double totalH = _cellGap * (endRow - pd.row - 1);
+        double totalH = _sumRowLines(pd.row + 1, endRow);
         for (int r = pd.row; r < endRow; r++) {
           totalH += rowH[r];
         }
@@ -1256,7 +1406,7 @@ class _RenderHyperTable extends RenderBox
       w += colWidths[c];
     }
     // Add the internal gaps between spanned columns (but not the outer ones).
-    w += _cellGap * (end - col - 1).clamp(0, _columnCount);
+    w += _sumColumnLines(col + 1, end);
     return w.clamp(0.0, double.infinity);
   }
 
@@ -1266,16 +1416,16 @@ class _RenderHyperTable extends RenderBox
       [List<(RenderBox, _TableCellParentData)>? children]) {
     // Precompute the left edge of each column (including the leading gap).
     final colX = List<double>.filled(_columnCount + 1, 0.0);
-    colX[0] = _cellGap;
+    colX[0] = _columnLine(0);
     for (int c = 0; c < _columnCount; c++) {
-      colX[c + 1] = colX[c] + colWidths[c] + _cellGap;
+      colX[c + 1] = colX[c] + colWidths[c] + _columnLine(c + 1);
     }
 
     // Precompute the top edge of each row (including the leading gap).
     final rowY = List<double>.filled(_rowCount + 1, 0.0);
-    rowY[0] = _cellGap;
+    rowY[0] = _rowLine(0);
     for (int r = 0; r < _rowCount; r++) {
-      rowY[r + 1] = rowY[r] + rowHeights[r] + _cellGap;
+      rowY[r + 1] = rowY[r] + rowHeights[r] + _rowLine(r + 1);
     }
     _colLefts = colX;
     _rowTops = rowY;
@@ -1284,7 +1434,7 @@ class _RenderHyperTable extends RenderBox
       // Compute the total height available to this cell (spanned rows + inner
       // borders between them).  For rowspan=1 this equals rowHeights[row].
       final endRow = math.min(pd.row + pd.rowspan, _rowCount);
-      double cellSlotH = _cellGap * (endRow - pd.row - 1);
+      double cellSlotH = _sumRowLines(pd.row + 1, endRow);
       for (int r = pd.row; r < endRow; r++) {
         cellSlotH += rowHeights[r];
       }
@@ -1337,8 +1487,8 @@ class _RenderHyperTable extends RenderBox
         Rect.fromLTRB(
           colX[pd.col],
           rowY[pd.row],
-          colX[endCol] - _cellGap,
-          rowY[endRow] - _cellGap,
+          colX[endCol] - _columnLine(endCol),
+          rowY[endRow] - _rowLine(endRow),
         ).shift(offset),
         Paint()..color = background,
       );
@@ -1352,25 +1502,29 @@ class _RenderHyperTable extends RenderBox
     }
 
     // ── collapse (default) — merged grid bars ────────────────────────────────
-    // In collapse mode `_cellGap == _borderWidth`, so the layout size computed
-    // with `_cellGap` matches the `_borderWidth` arithmetic here exactly.
     final paint = Paint()
       ..color = _borderColor
       ..style = PaintingStyle.fill;
 
+    final colLines = [
+      for (var c = 0; c <= _columnCount; c++) _columnLine(c),
+    ];
+    final rowLines = [
+      for (var r = 0; r <= _rowCount; r++) _rowLine(r),
+    ];
     final totalW = _colWidths!.fold(0.0, (s, v) => s + v) +
-        _borderWidth * (_columnCount + 1);
+        colLines.fold(0.0, (s, v) => s + v);
     final totalH = _rowHeights!.fold(0.0, (s, v) => s + v) +
-        _borderWidth * (_rowCount + 1);
+        rowLines.fold(0.0, (s, v) => s + v);
 
     // Top edge of each horizontal line and left edge of each vertical line.
     final lineY = List<double>.filled(_rowCount + 1, offset.dy);
     for (int r = 0; r < _rowCount; r++) {
-      lineY[r + 1] = lineY[r] + (_borderWidth + _rowHeights![r]);
+      lineY[r + 1] = lineY[r] + rowLines[r] + _rowHeights![r];
     }
     final lineX = List<double>.filled(_columnCount + 1, offset.dx);
     for (int c = 0; c < _columnCount; c++) {
-      lineX[c + 1] = lineX[c] + (_borderWidth + _colWidths![c]);
+      lineX[c + 1] = lineX[c] + colLines[c] + _colWidths![c];
     }
 
     // In the collapsing border model (CSS 2.1 §17.6.2) borders sit on cell
@@ -1397,27 +1551,33 @@ class _RenderHyperTable extends RenderBox
 
     // Horizontal lines (one per row boundary, plus top and bottom).
     for (int r = 0; r <= _rowCount; r++) {
+      final width = rowLines[r];
+      if (width <= 0) continue;
       _paintGridLine(
         canvas,
         paint,
         starts: lineX,
+        edgeWidths: colLines,
         end: offset.dx + totalW,
         covered: coveredCols[r],
         bar: (from, to) =>
-            Rect.fromLTRB(from, lineY[r], to, lineY[r] + _borderWidth),
+            Rect.fromLTRB(from, lineY[r], to, lineY[r] + width),
       );
     }
 
     // Vertical lines (one per column boundary, plus left and right).
     for (int c = 0; c <= _columnCount; c++) {
+      final width = colLines[c];
+      if (width <= 0) continue;
       _paintGridLine(
         canvas,
         paint,
         starts: lineY,
+        edgeWidths: rowLines,
         end: offset.dy + totalH,
         covered: coveredRows[c],
         bar: (from, to) =>
-            Rect.fromLTRB(lineX[c], from, lineX[c] + _borderWidth, to),
+            Rect.fromLTRB(lineX[c], from, lineX[c] + width, to),
       );
     }
   }
@@ -1430,6 +1590,7 @@ class _RenderHyperTable extends RenderBox
     Canvas canvas,
     Paint paint, {
     required List<double> starts,
+    required List<double> edgeWidths,
     required double end,
     required Set<int>? covered,
     required Rect Function(double from, double to) bar,
@@ -1442,7 +1603,7 @@ class _RenderHyperTable extends RenderBox
         i++;
       }
       if (i > first) {
-        final to = i == count ? end : starts[i] + _borderWidth;
+        final to = i == count ? end : starts[i] + edgeWidths[i];
         canvas.drawRect(bar(starts[first], to), paint);
       }
       i++;

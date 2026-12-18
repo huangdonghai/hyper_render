@@ -334,14 +334,14 @@ class StyleResolver {
     ),
     'td': ComputedStyle(
       display: DisplayType.tableCell,
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(1),
       borderWidth: const EdgeInsets.all(1),
       borderColor: const Color(0xFFEEEEEE),
     ),
     'th': ComputedStyle(
       display: DisplayType.tableCell,
       fontWeight: FontWeight.bold,
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(1),
       backgroundColor: const Color(0xFFF5F5F5),
       borderWidth: const EdgeInsets.all(1),
       borderColor: const Color(0xFFDDDDDD),
@@ -838,6 +838,27 @@ class StyleResolver {
       if (va != null) {
         style.verticalAlign = va;
         style.markExplicitlySet('vertical-align');
+      }
+    }
+
+    // Presentational `width` / `align` attributes on table cells. Browsers
+    // map these to CSS before author styles, so later rules still win.
+    if (tagName == 'td' || tagName == 'th') {
+      final widthAttr = node.attributes['width'];
+      if (widthAttr != null) {
+        final width = _parseLength(widthAttr);
+        if (width != null && width >= 0) {
+          style.width = width;
+          style.markExplicitlySet('width');
+        }
+      }
+      final alignAttr = node.attributes['align'];
+      if (alignAttr != null) {
+        final align = _parseTextAlign(alignAttr);
+        if (align != null) {
+          style.textAlign = align;
+          style.markExplicitlySet('text-align');
+        }
       }
     }
 

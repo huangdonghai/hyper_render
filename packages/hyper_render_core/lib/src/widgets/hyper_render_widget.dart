@@ -573,7 +573,7 @@ class HyperRenderWidget extends MultiChildRenderObjectWidget {
         src: src,
         width: width,
         height: height,
-        borderRadius: 8.0,
+        borderRadius: node.style.borderRadius?.topLeft.x ?? 0,
         enableContextMenu: true,
         imageLoader: imageLoader,
       );
